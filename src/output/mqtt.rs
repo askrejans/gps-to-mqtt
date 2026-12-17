@@ -33,7 +33,7 @@ use crate::models::{
 };
 use crate::shared::{BusEvent, Counters, LinkStatus, Shared};
 use anyhow::{Context, Result};
-use rumqttc::{AsyncClient, Event, LastWill, MqttOptions, Packet, QoS, Transport};
+use rumqttc::{AsyncClient, Event, LastWill, MqttOptions, Packet, PublishOptions, QoS, Transport};
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -56,8 +56,8 @@ pub fn client_id(config: &AppConfig) -> String {
 }
 
 fn options(config: &AppConfig, client_id: &str) -> Result<MqttOptions> {
-    let mut o = MqttOptions::new(client_id, &config.mqtt_host, config.mqtt_port);
-    o.set_keep_alive(Duration::from_secs(config.mqtt_keep_alive_s.max(5)));
+    let mut o = MqttOptions::new(client_id, (&config.mqtt_host, config.mqtt_port));
+    o.set_keep_alive(config.mqtt_keep_alive_s.clamp(5, u16::MAX as u64) as u16);
     o.set_clean_session(true);
     o.set_request_channel_capacity(1024);
     o.set_max_packet_size(256 * 1024, 256 * 1024);
@@ -148,7 +148,13 @@ pub fn legacy_fix(fix: &Fix) -> Vec<(&'static str, String)> {
     }
     v.push(("/QTY", fix.quality.code().to_string()));
     if let Some(t) = fix.utc_time {
-        v.push(("/TME", t.to_string()));
+        v.push((
+            "/TME",
+            format!(
+                "{t:.prec$}",
+                prec = crate::models::utc_precision(t.subsec_nanosecond())
+            ),
+        ));
     }
     if let Some(d) = fix.utc_date {
         v.push(("/DTE", d.to_string()));
@@ -226,7 +232,7 @@ pub fn owntracks(fix: &Fix, tid: &str) -> Option<String> {
     let (lat, lon) = fix.position()?;
     let tst = fix
         .time
-        .map(|t| t.timestamp())
+        .map(|t| t.as_second())
         .unwrap_or(fix.received_ms / 1000);
     let mut doc = json!({
         "_type": "location",
@@ -554,7 +560,7 @@ pub fn demand_reply(shared: &Shared) -> Option<String> {
 pub async fn run(config: AppConfig, shared: Arc<Shared>, cancel: CancellationToken) -> Result<()> {
     let id = client_id(&config);
     let opts = options(&config, &id)?;
-    let (client, mut eventloop) = AsyncClient::new(opts, 1024);
+    let (client, mut eventloop) = AsyncClient::builder(opts).capacity(1024).build();
     let (conn_tx, conn_rx) = watch::channel(0u64);
     info!(
         "MQTT client {id} → {}, base topic {} ({})",
@@ -588,7 +594,7 @@ pub async fn run(config: AppConfig, shared: Arc<Shared>, cancel: CancellationTok
                         if c.ready(seq, now)
                             && let Some(doc) = demand_reply(&el_shared)
                         {
-                            match el_client.try_publish(reply.clone(), QoS::AtMostOnce, false, doc) {
+                            match el_client.try_publish(reply.clone(), doc, PublishOptions::new(QoS::AtMostOnce)) {
                                 Ok(()) => Counters::inc(&el_shared.counters.mqtt_published),
                                 Err(_) => Counters::inc(&el_shared.counters.mqtt_dropped),
                             }
@@ -637,7 +643,11 @@ pub async fn run(config: AppConfig, shared: Arc<Shared>, cancel: CancellationTok
                     if c.ready(demand_sequence(&el_shared), now)
                         && let Some(doc) = demand_reply(&el_shared)
                     {
-                        match el_client.try_publish(reply, QoS::AtMostOnce, false, doc) {
+                        match el_client.try_publish(
+                            reply,
+                            doc,
+                            PublishOptions::new(QoS::AtMostOnce),
+                        ) {
                             Ok(()) => Counters::inc(&el_shared.counters.mqtt_published),
                             Err(_) => Counters::inc(&el_shared.counters.mqtt_dropped),
                         }
@@ -713,7 +723,10 @@ impl Publisher {
     }
 
     fn send(&self, topic: String, payload: String, retain: bool, qos: QoS) -> bool {
-        match self.client.try_publish(topic, qos, retain, payload) {
+        match self
+            .client
+            .try_publish(topic, payload, PublishOptions::new(qos).retain(retain))
+        {
             Ok(()) => {
                 Counters::inc(&self.shared.counters.mqtt_published);
                 true
@@ -768,7 +781,7 @@ impl Publisher {
         if shutting_down {
             inputs.link = crate::shared::LinkStatus::Disconnected;
         }
-        let wall = chrono::Utc::now().timestamp_millis();
+        let wall = jiff::Timestamp::now().as_millisecond();
         let (doc, state, link) = self.health.document(now, wall, &inputs);
         if (force || self.health.due(now, state, link))
             && self.send(
@@ -945,7 +958,7 @@ impl Publisher {
 mod tests {
     use super::*;
     use crate::models::{FixQuality, Satellite, Telemetry};
-    use chrono::{NaiveDate, NaiveTime, TimeZone, Utc};
+    use jiff::civil::{Date, Time};
 
     fn fix() -> Fix {
         Fix {
@@ -960,9 +973,9 @@ mod tests {
             satellites_in_view: Some(20),
             hdop: Some(0.8),
             vdop: Some(1.234),
-            utc_time: NaiveTime::from_hms_milli_opt(12, 0, 0, 100),
-            utc_date: NaiveDate::from_ymd_opt(2026, 9, 23),
-            time: Some(Utc.timestamp_millis_opt(1_790_164_800_100).unwrap()),
+            utc_time: Time::new(12, 0, 0, 100_000_000).ok(),
+            utc_date: Date::new(2026, 9, 23).ok(),
+            time: Some(jiff::Timestamp::from_millisecond(1_790_164_800_100).unwrap()),
             accuracy_m: Some(4.0),
             accuracy_source: Some(AccuracySource::HdopEstimate),
             mgrs: Some("35V LC 12345 67890".into()),

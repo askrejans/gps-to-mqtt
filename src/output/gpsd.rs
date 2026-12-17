@@ -24,7 +24,7 @@ const MAX_COMMAND: usize = 1024;
 
 fn iso(fix: &Fix) -> Option<String> {
     fix.time
-        .map(|t| t.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string())
+        .map(|t| t.strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string())
 }
 
 fn device_path(shared: &Shared) -> String {
@@ -255,7 +255,7 @@ mod tests {
     use super::*;
     use crate::models::{AccuracySource, FixMode};
     use crate::shared::Info;
-    use chrono::{TimeZone, Utc};
+
     use std::time::Duration;
     use tokio::io::{AsyncBufReadExt, BufReader};
 
@@ -264,7 +264,7 @@ mod tests {
             valid: true,
             mode: FixMode::Fix3D,
             quality: FixQuality::Dgps,
-            time: Some(Utc.timestamp_millis_opt(1_790_164_800_100).unwrap()),
+            time: Some(jiff::Timestamp::from_millisecond(1_790_164_800_100).unwrap()),
             latitude: Some(56.9),
             longitude: Some(24.1),
             altitude_m: Some(10.0),

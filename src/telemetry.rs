@@ -63,7 +63,7 @@ impl TelemetryCalculator {
 
         let t_ms = fix
             .time
-            .map(|t| t.timestamp_millis())
+            .map(|t| t.as_millisecond())
             .unwrap_or(fix.received_ms);
 
         if speed < MIN_SPEED_MPS {
@@ -138,11 +138,10 @@ pub fn haversine(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
 mod tests {
     use super::*;
     use crate::models::FixQuality;
-    use chrono::{TimeZone, Utc};
 
     fn fix(ms: i64, lat: f64, speed_mps: f64, course: f64) -> Fix {
         Fix {
-            time: Some(Utc.timestamp_millis_opt(1_790_164_800_000 + ms).unwrap()),
+            time: Some(jiff::Timestamp::from_millisecond(1_790_164_800_000 + ms).unwrap()),
             valid: true,
             quality: FixQuality::Gps,
             latitude: Some(lat),

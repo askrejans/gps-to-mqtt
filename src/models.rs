@@ -3,7 +3,7 @@
 //! Units are SI at rest (metres, metres/second, degrees, seconds). Unit
 //! conversions happen only at output boundaries.
 
-use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
+use jiff::civil::{Date, Time};
 use serde::Serialize;
 
 pub const MPS_TO_KPH: f64 = 3.6;
@@ -267,11 +267,12 @@ pub struct Fix {
     /// Monotonic counter of emitted fixes in this process.
     pub sequence: u64,
     /// Receiver UTC time (date + time); `None` until a date has been seen.
-    pub time: Option<DateTime<Utc>>,
+    #[serde(serialize_with = "serialize_utc")]
+    pub time: Option<jiff::Timestamp>,
     #[serde(skip)]
-    pub utc_time: Option<NaiveTime>,
+    pub utc_time: Option<Time>,
     #[serde(skip)]
-    pub utc_date: Option<NaiveDate>,
+    pub utc_date: Option<Date>,
     /// Host wall-clock time when the epoch was completed (Unix ms).
     pub received_ms: i64,
     /// True when the receiver reports a usable, measured position.
@@ -327,6 +328,28 @@ impl Fix {
             _ => None,
         }
     }
+}
+
+// Keep the established MQTT/API fractional-second widths, including trailing zeros.
+pub(crate) fn utc_precision(nanos: i32) -> usize {
+    if nanos == 0 {
+        0
+    } else if nanos % 1_000_000 == 0 {
+        3
+    } else if nanos % 1_000 == 0 {
+        6
+    } else {
+        9
+    }
+}
+
+fn serialize_utc<S: serde::Serializer>(
+    stamp: &Option<jiff::Timestamp>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    stamp
+        .map(|t| format!("{t:.prec$}", prec = utc_precision(t.subsec_nanosecond())))
+        .serialize(serializer)
 }
 
 #[cfg(test)]

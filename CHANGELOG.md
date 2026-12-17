@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.8.2
+
+- Use the MQTT 3.1.1 client rumqttc-v4-next 0.34.0 with rustls and AWS-LC to remove the legacy rustls-webpki and rustls-pemfile dependencies. Use Jiff for UTC capture times and keep existing topic and timestamp formats.
+
 ## 0.8.1
 
 - Refresh the Linux dependencies, including serde_json 1.0.157. Existing configuration and wire formats are unchanged.

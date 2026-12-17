@@ -1,7 +1,7 @@
 //! Strict parsers for individual NMEA field formats.
 
 use anyhow::{Context, Result, bail};
-use chrono::{NaiveDate, NaiveTime};
+use jiff::civil::{Date, Time};
 
 /// Optional numeric field: empty or malformed → `None`; non-finite values rejected.
 pub fn num(s: &str) -> Option<f64> {
@@ -13,14 +13,14 @@ pub fn int(s: &str) -> Option<u32> {
 }
 
 /// Parse time from NMEA format (`HHMMSS` with optional `.s…` fraction).
-pub fn parse_time(time_str: &str) -> Result<NaiveTime> {
+pub fn parse_time(time_str: &str) -> Result<Time> {
     if !time_str.is_ascii() || time_str.len() < 6 {
         bail!("Invalid time string");
     }
 
-    let hour: u32 = time_str[0..2].parse().context("Invalid hour")?;
-    let minute: u32 = time_str[2..4].parse().context("Invalid minute")?;
-    let second: u32 = time_str[4..6].parse().context("Invalid second")?;
+    let hour: i8 = time_str[0..2].parse().context("Invalid hour")?;
+    let minute: i8 = time_str[2..4].parse().context("Invalid minute")?;
+    let second: i8 = time_str[4..6].parse().context("Invalid second")?;
 
     let fraction = &time_str[6..];
     let nanos = if fraction.is_empty() {
@@ -34,20 +34,20 @@ pub fn parse_time(time_str: &str) -> Result<NaiveTime> {
         }
         digits.parse::<u32>()? * 10_u32.pow(9 - digits.len() as u32)
     };
-    NaiveTime::from_hms_nano_opt(hour, minute, second, nanos).context("Invalid time values")
+    Time::new(hour, minute, second, nanos as i32).context("Invalid time values")
 }
 
 /// Parse date from NMEA format (`DDMMYY`, years 2000–2099).
-pub fn parse_date(date_str: &str) -> Result<NaiveDate> {
+pub fn parse_date(date_str: &str) -> Result<Date> {
     if date_str.len() != 6 || !date_str.bytes().all(|c| c.is_ascii_digit()) {
         bail!("Invalid date string");
     }
 
-    let day: u32 = date_str[0..2].parse()?;
-    let month: u32 = date_str[2..4].parse()?;
-    let year: i32 = date_str[4..6].parse::<i32>()? + 2000;
+    let day: i8 = date_str[0..2].parse()?;
+    let month: i8 = date_str[2..4].parse()?;
+    let year: i16 = date_str[4..6].parse::<i16>()? + 2000;
 
-    NaiveDate::from_ymd_opt(year, month, day).context("Invalid date values")
+    Date::new(year, month, day).context("Invalid date values")
 }
 
 /// Parse coordinate from NMEA format (`DDMM.MMMM` / `DDDMM.MMMM`) into signed degrees.
@@ -86,7 +86,6 @@ pub fn parse_coordinate(coord_str: &str, dir: &str) -> Result<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::{Datelike, Timelike};
 
     #[test]
     fn coordinates() {
@@ -107,7 +106,10 @@ mod tests {
     fn times_and_dates() {
         let t = parse_time("123519").unwrap();
         assert_eq!((t.hour(), t.minute(), t.second()), (12, 35, 19));
-        assert_eq!(parse_time("092750.25").unwrap().nanosecond(), 250_000_000);
+        assert_eq!(
+            parse_time("092750.25").unwrap().subsec_nanosecond(),
+            250_000_000
+        );
         assert!(parse_time("123").is_err());
         assert!(parse_time("123519.").is_err());
         let d = parse_date("230323").unwrap();

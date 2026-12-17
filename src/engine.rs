@@ -18,7 +18,7 @@ use crate::models::{
 use crate::nmea::Sentence;
 use crate::nmea::fields::{int, num, parse_coordinate, parse_date, parse_time};
 use crate::telemetry::TelemetryCalculator;
-use chrono::{NaiveDate, NaiveTime, Utc};
+use jiff::civil::{Date, Time};
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
@@ -55,7 +55,7 @@ struct Aux {
 
 #[derive(Default)]
 struct Epoch {
-    time: Option<NaiveTime>,
+    time: Option<Time>,
     fix: Fix,
     status_void: bool,
     quality: Option<FixQuality>,
@@ -79,12 +79,12 @@ pub struct Ingest {
 }
 
 pub struct Engine {
-    date: Option<NaiveDate>,
+    date: Option<Date>,
     epoch: Epoch,
     aux: Aux,
     sats: HashMap<(Constellation, u32), SatEntry>,
     used: HashSet<(Option<Constellation>, u32)>,
-    used_epoch: Option<Option<NaiveTime>>,
+    used_epoch: Option<Option<Time>>,
     satellite_timeout: Duration,
     sequence: u64,
     telemetry: Option<TelemetryCalculator>,
@@ -181,7 +181,7 @@ impl Engine {
 
     /// Switch to the epoch of `time`, returning the previous epoch's fix if it
     /// was never emitted.
-    fn enter_epoch(&mut self, time: Option<NaiveTime>, now: Instant) -> Option<Fix> {
+    fn enter_epoch(&mut self, time: Option<Time>, now: Instant) -> Option<Fix> {
         let time = time?;
         if self.epoch.time == Some(time) {
             return None;
@@ -210,10 +210,10 @@ impl Engine {
         fix.utc_time = self.epoch.time;
         fix.utc_date = self.date;
         fix.time = match (self.date, self.epoch.time) {
-            (Some(d), Some(t)) => Some(d.and_time(t).and_utc()),
+            (Some(d), Some(t)) => jiff::tz::Offset::UTC.to_timestamp(d.to_datetime(t)).ok(),
             _ => None,
         };
-        fix.received_ms = Utc::now().timestamp_millis();
+        fix.received_ms = jiff::Timestamp::now().as_millisecond();
 
         let quality = self.epoch.quality.unwrap_or(if self.epoch.status_void {
             FixQuality::Invalid
@@ -484,7 +484,8 @@ impl Engine {
 
     fn zda(&mut self, s: &Sentence<'_>) {
         if let (Some(d), Some(m), Some(y)) = (int(s.field(1)), int(s.field(2)), int(s.field(3)))
-            && let Some(date) = NaiveDate::from_ymd_opt(y as i32, m, d)
+            && let (Ok(y), Ok(m), Ok(d)) = (i16::try_from(y), i8::try_from(m), i8::try_from(d))
+            && let Ok(date) = Date::new(y, m, d)
         {
             self.date = Some(date);
         }
@@ -551,7 +552,7 @@ mod tests {
         assert_eq!(fix.satellites_used, Some(12));
         assert_eq!(fix.altitude_m, Some(12.0));
         assert!((fix.speed_mps.unwrap() - 50.0 * KNOTS_TO_MPS).abs() < 1e-9);
-        assert_eq!(fix.time.unwrap().timestamp_millis(), 1_790_164_800_000);
+        assert_eq!(fix.time.unwrap().as_millisecond(), 1_790_164_800_000);
         assert_eq!(fix.accuracy_source, Some(AccuracySource::HdopEstimate));
         assert_eq!(fix.accuracy_m, Some(4.0));
         assert_eq!(
@@ -574,7 +575,7 @@ mod tests {
         assert!(feed(&mut e, RMC, t).fix.is_none());
         let next = RMC.replace("120000.00", "120001.00");
         let fix = feed(&mut e, &next, t).fix.expect("previous epoch flushed");
-        assert_eq!(fix.utc_time, NaiveTime::from_hms_opt(12, 0, 0));
+        assert_eq!(fix.utc_time, Time::new(12, 0, 0, 0).ok());
         assert!(fix.valid);
         assert_eq!(fix.mode, FixMode::Fix2D);
     }
@@ -679,7 +680,7 @@ mod tests {
         let fix = e
             .flush_if_idle(t + Duration::from_secs(5), Duration::from_secs(1))
             .unwrap();
-        assert_eq!(fix.time.unwrap().timestamp_millis(), 1_790_164_800_000);
+        assert_eq!(fix.time.unwrap().as_millisecond(), 1_790_164_800_000);
     }
 
     #[test]

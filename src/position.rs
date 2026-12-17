@@ -1,6 +1,6 @@
 //! Coherent live position packets for G86. RMC and GGA must describe the same fix.
 use crate::nmea::fields::{parse_coordinate, parse_date, parse_time};
-use chrono::{NaiveTime, Utc};
+use jiff::civil::Time;
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
@@ -8,7 +8,13 @@ use std::sync::OnceLock;
 /// Per-process boot ID: on every position packet and on `<base>/health`.
 pub fn boot_id() -> &'static str {
     static BOOT: OnceLock<String> = OnceLock::new();
-    BOOT.get_or_init(|| format!("{}-{}", std::process::id(), Utc::now().timestamp_micros()))
+    BOOT.get_or_init(|| {
+        format!(
+            "{}-{}",
+            std::process::id(),
+            jiff::Timestamp::now().as_microsecond()
+        )
+    })
 }
 
 #[derive(Clone, Serialize)]
@@ -31,12 +37,12 @@ struct Position {
 }
 
 /// GGA quality part: time, accuracy, altitude, latitude, longitude, HDOP, satellites used.
-type Gga = (NaiveTime, f64, f64, f64, f64, f64, Option<u32>);
+type Gga = (Time, f64, f64, f64, f64, f64, Option<u32>);
 
 pub struct PositionEncoder {
     boot: String,
     sequence: u64,
-    rmc: Option<(NaiveTime, Position)>,
+    rmc: Option<(Time, Position)>,
     gga: Option<Gga>,
     last_timestamp: i64,
 }
@@ -82,11 +88,10 @@ impl PositionEncoder {
                     return None;
                 }
                 let time = parse_time(p[1]).ok()?;
-                let timestamp = parse_date(p[9])
+                let timestamp = jiff::tz::Offset::UTC
+                    .to_timestamp(parse_date(p[9]).ok()?.to_datetime(time))
                     .ok()?
-                    .and_time(time)
-                    .and_utc()
-                    .timestamp_millis();
+                    .as_millisecond();
                 let latitude = parse_coordinate(p[3], p[4]).ok()?;
                 let longitude = parse_coordinate(p[5], p[6]).ok()?;
                 let speed = p[7].parse::<f64>().ok()? * 1.852 / 3.6;

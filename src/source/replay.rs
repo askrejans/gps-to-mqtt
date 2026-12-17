@@ -8,7 +8,7 @@ use crate::hub::SourceEvent;
 use crate::nmea::Sentence;
 use crate::nmea::fields::parse_time;
 use crate::shared::LinkStatus;
-use chrono::NaiveTime;
+use jiff::civil::Time;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio_util::sync::CancellationToken;
@@ -17,7 +17,7 @@ use tracing::{info, warn};
 /// Longest pause honoured between epochs (gaps in a log are not replayed).
 const MAX_PAUSE: Duration = Duration::from_secs(2);
 
-fn epoch_time(line: &str) -> Option<NaiveTime> {
+fn epoch_time(line: &str) -> Option<Time> {
     let s = Sentence::parse(line, false).ok()?;
     match s.kind {
         "RMC" | "GGA" | "GNS" => parse_time(s.field(0)).ok(),
@@ -40,7 +40,7 @@ pub async fn run(config: &AppConfig, tx: Tx, cancel: CancellationToken) {
         info!("Replaying {path} at {speed}× speed");
         status(&tx, LinkStatus::Connected, format!("replay {path}"));
         let mut lines = BufReader::new(file).lines();
-        let mut last: Option<NaiveTime> = None;
+        let mut last: Option<Time> = None;
         loop {
             let line = tokio::select! {
                 _ = cancel.cancelled() => return,
@@ -51,7 +51,9 @@ pub async fn run(config: &AppConfig, tx: Tx, cancel: CancellationToken) {
                 && let Some(t) = epoch_time(&line)
             {
                 if let Some(prev) = last.filter(|p| *p != t) {
-                    let delta = (t - prev).to_std().unwrap_or_default().min(MAX_PAUSE);
+                    let delta = std::time::Duration::try_from(prev.duration_until(t))
+                        .unwrap_or_default()
+                        .min(MAX_PAUSE);
                     tokio::select! {
                         _ = cancel.cancelled() => return,
                         _ = tokio::time::sleep(delta.div_f64(speed)) => {}

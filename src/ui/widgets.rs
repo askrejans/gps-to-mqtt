@@ -232,7 +232,7 @@ pub fn overview(f: &mut Frame, area: Rect, v: &View) {
         row(
             "UTC",
             opt(fix.and_then(|f| f.time), |t| {
-                t.format("%Y-%m-%d %H:%M:%S%.3f").to_string()
+                t.strftime("%Y-%m-%d %H:%M:%S%.3f").to_string()
             }),
         ),
         row("Sequence", opt(fix, |f| f.sequence.to_string())),
