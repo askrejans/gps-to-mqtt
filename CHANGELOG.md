@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.8.1
+
+- Refresh the Linux dependencies, including serde_json 1.0.157. Existing configuration and wire formats are unchanged.
+
 ## 0.8.0
 
 - **Migration:** an unconfigured installation now publishes below `/telemetry/gps` instead of `/GOLF86/GPS`. Set `mqtt_base_topic` explicitly to `/GOLF86/GPS` before upgrading if consumers need the former default. Explicit settings and optional `car` namespaces keep their topics.
