@@ -1,621 +1,255 @@
 #!/usr/bin/env bash
-# =============================================================================
-# build_packages.sh – Cross-compile gps-to-mqtt for all platforms
+# Build release packages locally. The same file is used by ecu-, gps-,
+# sensors-, can-to-mqtt and io-to-net; project details are in package.env.
 #
-# Usage:
-#   ./scripts/build_packages.sh [options]
+#   scripts/build_packages.sh                      every platform of the project
+#   scripts/build_packages.sh linux-arm64 mac-x64  only these targets
 #
-# Options:
-#   --platform  linux|windows|mac|all   Target OS (default: all)
-#   --arch      x86|x64|arm|arm64|all  CPU architecture (default: all)
-#   --type      deb|rpm|zip|targz|all  Package format (default: all)
-#   --no-cross  Use local cargo instead of 'cross' for Linux/Windows targets
-#   --help      Show this help
+# Targets: linux-x64 linux-arm64 mac-x64 mac-arm64 windows-x64
+# Output:  release/<version>/ with .deb .rpm .tar.gz .zip and SHA256SUMS
 #
-# Cross-compilation targets produced:
-#   Linux   x64    → x86_64-unknown-linux-gnu          → .deb + .rpm
-#   Linux   arm64  → aarch64-unknown-linux-gnu          → .deb + .rpm
-#   Windows x64    → x86_64-pc-windows-gnu              → .zip
-#   macOS   x64    → x86_64-apple-darwin                → .tar.gz
-#   macOS   arm64  → aarch64-apple-darwin               → .tar.gz
-#
-# Mac prerequisites (brew install + rustup):
-#   Linux/Win:  cargo install cross  +  Docker (for cross)
-#   macOS:      rustup target add x86_64-apple-darwin aarch64-apple-darwin
-#               Xcode Command Line Tools (xcode-select --install)
-#
-# Outputs are written to:
-#   release/<version>/linux/deb/
-#   release/<version>/linux/rpm/
-#   release/<version>/windows/
-#   release/<version>/mac/
-# =============================================================================
-
+# Needs: rustup, python3, dpkg-deb, rpmbuild, zig + cargo-zigbuild (Linux),
+#        mingw-w64 (Windows), macOS (Mac targets).
+#   brew install dpkg rpm zig cargo-zigbuild mingw-w64
 set -euo pipefail
 
-# Prefer the rustup-managed toolchain: cross mounts the active toolchain into
-# Docker (a Homebrew rust under /opt/homebrew/Cellar is not shareable), and
-# rustup provides the std libraries for the other macOS/Windows targets.
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+PROJECT_DIR=$PWD
+log() { echo "[build] $*" >&2; }
+die() { echo "[build] $*" >&2; exit 1; }
+need() { command -v "$1" >/dev/null 2>&1 || die "'$1' is missing: brew install $2"; }
+
+case "${1:-}" in -h|--help) sed -n '2,15p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;; esac
+
+# rustup provides the standard libraries for the cross targets.
 if command -v rustup >/dev/null 2>&1; then
-    RUSTUP_CARGO="$(rustup which cargo 2>/dev/null || true)"
-    [[ -n "$RUSTUP_CARGO" ]] && export PATH="$(dirname "$RUSTUP_CARGO"):$PATH"
+    PATH="$(dirname "$(rustup which cargo)"):$PATH"
+    export PATH
 fi
 
-# ---------------------------------------------------------------------------
-# Defaults
-# ---------------------------------------------------------------------------
-PLATFORM_TARGET="all"
-ARCH_TARGET="all"
-PKG_TYPE="all"
-USE_CROSS=true
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+# Project settings, see package.env.
+SERVICE_GROUPS=""; EXTRA_DOCS=""; CARGO_FEATURES=""; UNIT_EDIT=""; SERVICE_KEPT_SINCE=""
+# shellcheck source=/dev/null
+. scripts/package.env
+VERSION=$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -1)
+URL=$(sed -n 's/^repository *= *"\(.*\)"/\1/p' Cargo.toml | head -1)
+URL=${URL:-https://github.com/askrejans/$NAME}
+MAINTAINER="G86 Racing <api@g86racing.com>"
+OUT="$PROJECT_DIR/release/$VERSION"
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/$NAME-package.XXXXXX")
+trap 'rm -rf "$WORK"' EXIT
+mkdir -p "$OUT"
 
-# ---------------------------------------------------------------------------
-# Parse arguments
-# ---------------------------------------------------------------------------
-while [[ $# -gt 0 ]]; do
+triple_of() {
     case "$1" in
-        --platform) PLATFORM_TARGET="$2"; shift 2 ;;
-        --arch)     ARCH_TARGET="$2";     shift 2 ;;
-        --type)     PKG_TYPE="$2";        shift 2 ;;
-        --no-cross) USE_CROSS=false;      shift   ;;
-        --help)
-            head -30 "$0" | grep "^#" | sed 's/^# \?//'
-            exit 0
-            ;;
-        *) echo "Unknown option: $1" >&2; exit 1 ;;
-    esac
-done
-
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-log()  { echo "[BUILD] $*" >&2; }
-warn() { echo "[WARN]  $*" >&2; }
-die()  { echo "[ERROR] $*" >&2; exit 1; }
-
-require_cmd() {
-    command -v "$1" >/dev/null 2>&1 || die "'$1' is not installed. $2"
-}
-
-# ---------------------------------------------------------------------------
-# Package metadata
-# ---------------------------------------------------------------------------
-PKG_NAME="gps-to-mqtt"
-PKG_VERSION="$(grep '^version' "$PROJECT_DIR/Cargo.toml" | head -1 | sed 's/.*"\(.*\)".*/\1/')"
-PKG_DESCRIPTION="GPS to MQTT bridge service"
-PKG_MAINTAINER="askrejans <arvis.skrejans@gmail.com>"
-PKG_LICENSE="GPL-3.0-only"
-PKG_URL="https://github.com/askrejans/gps-to-mqtt"
-SERVICE_FILE="$PROJECT_DIR/gps-to-mqtt.service"
-
-log "Package: $PKG_NAME v$PKG_VERSION"
-
-RELEASE_DIR="$PROJECT_DIR/release/$PKG_VERSION"
-LINUX_DEB_DIR="$RELEASE_DIR/linux/deb"
-LINUX_RPM_DIR="$RELEASE_DIR/linux/rpm"
-WIN_DIR="$RELEASE_DIR/windows"
-MAC_DIR="$RELEASE_DIR/mac"
-
-# ---------------------------------------------------------------------------
-# Target triple lookup
-# ---------------------------------------------------------------------------
-get_triple() {
-    case "$1" in
-        linux-x64)   echo "x86_64-unknown-linux-gnu" ;;
-        linux-arm64) echo "aarch64-unknown-linux-gnu" ;;
-        win-x64)     echo "x86_64-pc-windows-gnu" ;;
-        mac-x64)     echo "x86_64-apple-darwin" ;;
-        mac-arm64)   echo "aarch64-apple-darwin" ;;
-        *) die "Unknown target '$1'" ;;
+        linux-x64)   echo x86_64-unknown-linux-gnu ;;
+        linux-arm64) echo aarch64-unknown-linux-gnu ;;
+        mac-x64)     echo x86_64-apple-darwin ;;
+        mac-arm64)   echo aarch64-apple-darwin ;;
+        windows-x64) echo x86_64-pc-windows-gnu ;;
+        *) die "Unknown target '$1'. Use: linux-x64 linux-arm64 mac-x64 mac-arm64 windows-x64" ;;
     esac
 }
 
-# Human-readable package arch strings used in filenames / control files
-deb_arch_of() {
-    case "$1" in
-        linux-x64)   echo "amd64" ;;
-        linux-arm64) echo "arm64" ;;
+# Compile one target and copy the program to $WORK/<target>/.
+compile() {
+    local target=$1 triple program=$NAME args
+    triple=$(triple_of "$target")
+    args=(--release --locked --bin "$NAME" --target-dir "$PROJECT_DIR/target")
+    [[ -n $CARGO_FEATURES ]] && args+=(--features "$CARGO_FEATURES")
+    rustup target add "$triple" >/dev/null 2>&1 || true
+    log "Compiling $NAME $VERSION for $target"
+    case "$target" in
+        # glibc 2.28 covers Debian 10, Ubuntu 20.04, RHEL 8 and newer.
+        linux-*)
+            need zig zig; need cargo-zigbuild cargo-zigbuild
+            cargo zigbuild "${args[@]}" --target "$triple.2.28" >&2 ;;
+        mac-*)
+            MACOSX_DEPLOYMENT_TARGET=13.0 cargo build "${args[@]}" --target "$triple" >&2 ;;
+        windows-*)
+            need x86_64-w64-mingw32-gcc mingw-w64; program=$NAME.exe
+            CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc \
+                cargo build "${args[@]}" --target "$triple" >&2 ;;
     esac
+    mkdir -p "$WORK/$target"
+    cp "$PROJECT_DIR/target/$triple/release/$program" "$WORK/$target/$program"
+    python3 scripts/third_party_licenses.py "$triple" "$CARGO_FEATURES" > "$WORK/$target/THIRD_PARTY_LICENSES.txt"
 }
 
-rpm_arch_of() {
-    case "$1" in
-        linux-x64)   echo "x86_64" ;;
-        linux-arm64) echo "aarch64" ;;
-    esac
-}
-
-# ---------------------------------------------------------------------------
-# Build active targets list
-# ---------------------------------------------------------------------------
-LINUX_TARGETS=()
-WIN_TARGETS=()
-MAC_TARGETS=()
-
-add_linux_arch() {
-    case "$1" in
-        x64)   LINUX_TARGETS+=("linux-x64") ;;
-        arm64) LINUX_TARGETS+=("linux-arm64") ;;
-        all)   LINUX_TARGETS+=("linux-x64" "linux-arm64") ;;
-        x86|arm) warn "32-bit Linux targets are disabled; skipping" ;;
-        *) die "Unknown arch '$1' for linux" ;;
-    esac
-}
-
-add_win_arch() {
-    case "$1" in
-        x64)   WIN_TARGETS+=("win-x64") ;;
-        all)   WIN_TARGETS+=("win-x64") ;;
-        x86)   warn "32-bit Windows target is disabled; skipping" ;;
-        arm|arm64)
-            warn "Windows arm/arm64 cross-compilation is not supported; skipping" ;;
-        *) die "Unknown arch '$1' for windows" ;;
-    esac
-}
-
-add_mac_arch() {
-    case "$1" in
-        x64)   MAC_TARGETS+=("mac-x64") ;;
-        arm64) MAC_TARGETS+=("mac-arm64") ;;
-        all)   MAC_TARGETS+=("mac-x64" "mac-arm64") ;;
-        x86|arm)
-            warn "macOS $1 is not a supported target; skipping" ;;
-        *) die "Unknown arch '$1' for mac" ;;
-    esac
-}
-
-case "$PLATFORM_TARGET" in
-    linux)
-        add_linux_arch "$ARCH_TARGET"
-        ;;
-    windows)
-        add_win_arch "$ARCH_TARGET"
-        ;;
-    mac)
-        add_mac_arch "$ARCH_TARGET"
-        ;;
-    all)
-        add_linux_arch "$ARCH_TARGET"
-        add_win_arch   "$ARCH_TARGET"
-        add_mac_arch   "$ARCH_TARGET"
-        ;;
-    *) die "Unknown platform '$PLATFORM_TARGET'. Use linux, windows, mac, or all." ;;
-esac
-
-# ---------------------------------------------------------------------------
-# Docker check – must be running for Linux/Windows cross-compilation via cross
-# ---------------------------------------------------------------------------
-check_docker() {
-    if $USE_CROSS; then
-        require_cmd docker "Install Docker Desktop from https://docs.docker.com/desktop/mac/"
-        if ! docker info >/dev/null 2>&1; then
-            die "Docker is not running. Start Docker Desktop, wait for it to be ready, then retry."
-        fi
-        log "Docker is running."
-        # cross Docker images are x86_64-only. On Apple Silicon, tell Docker to
-        # pull and run the amd64 image via Rosetta emulation (transparent, fast).
-        export DOCKER_DEFAULT_PLATFORM=linux/amd64
-        # cross mounts the host cargo registry; make sure every crate source
-        # of the lockfile is extracted there before the containers compile.
-        (cd "$PROJECT_DIR" && cargo fetch --locked) || die "cargo fetch failed"
-    fi
-}
-
-# ---------------------------------------------------------------------------
-# Compile binary
-# Returns path to the compiled binary.
-# For macOS targets, always uses native cargo (cross doesn't support darwin).
-# For Linux/Windows, uses 'cross' unless --no-cross.
-# ---------------------------------------------------------------------------
-build_binary() {
-    local target="$1"   # e.g. linux-x64
-    local triple
-    triple="$(get_triple "$target")"
-    local bin_ext=""
-    [[ "$target" == win-* ]] && bin_ext=".exe"
-    local bin_dir="$PROJECT_DIR/target/$triple/release"
-    local bin_out="$bin_dir/${PKG_NAME}${bin_ext}"
-
-    log "Compiling for $triple …"
-
-    if [[ "$target" == mac-* ]]; then
-        # macOS targets must be built natively on macOS with the Apple SDK.
-        rustup target add "$triple" 2>/dev/null || true
-        (cd "$PROJECT_DIR" && cargo build --release --target "$triple")
-    elif $USE_CROSS; then
-        require_cmd cross "Install with: cargo install cross  (also needs Docker)"
-        # Run cross from the project dir – cross maps cwd into the container,
-        # so --manifest-path with a host path breaks inside Docker.
-        # cross container images are amd64-only; on Apple Silicon use Rosetta via DOCKER_DEFAULT_PLATFORM.
-        (cd "$PROJECT_DIR" && DOCKER_DEFAULT_PLATFORM=linux/amd64 cross build --release --target "$triple")
+# Portable archive: program, example config, licences.
+archive() {
+    local target=$1 label=$2 dir
+    dir="$WORK/archive/${NAME}_${VERSION}_$label"
+    mkdir -p "$dir"
+    cp "$WORK/$target/"* "$dir/"
+    cp "$EXAMPLE_CONFIG" "$dir/$CONFIG_NAME.example"
+    # shellcheck disable=SC2086
+    cp "$LICENSE_FILE" README.md CHANGELOG.md $EXTRA_DOCS "$dir/"
+    if [[ $target == windows-* ]]; then
+        rm -f "$OUT/${dir##*/}.zip"
+        (cd "$dir" && zip -qr "$OUT/${dir##*/}.zip" .)
     else
-        rustup target add "$triple" 2>/dev/null || true
-        (cd "$PROJECT_DIR" && cargo build --release --target "$triple")
+        [[ $target == linux-* ]] && write_unit "$dir/$NAME.service"
+        # Homebrew expects the files at the top of the archive.
+        COPYFILE_DISABLE=1 tar -czf "$OUT/${dir##*/}.tar.gz" -C "$dir" .
     fi
-
-    # Verify the binary was actually produced – catches silent build failures.
-    [[ -f "$bin_out" ]] || \
-        die "Binary not found after build: $bin_out  (did compilation succeed?)"
-
-    echo "$bin_out"
 }
 
-# ---------------------------------------------------------------------------
-# DEB packaging
-# ---------------------------------------------------------------------------
-build_deb() {
-    local target="$1"   # e.g. linux-x64
-    require_cmd dpkg-deb "Install: sudo apt-get install dpkg-dev  OR  brew install dpkg"
+write_unit() { sed "${UNIT_EDIT:-;}" "$SERVICE_FILE" > "$1"; }
 
-    local bin_path
-    bin_path="$(build_binary "$target")" || return 1
-    local deb_arch
-    deb_arch="$(deb_arch_of "$target")"
+# Shared by the DEB and RPM maintainer scripts.
+setup_script() {
+    cat <<SETUP
+for group in $SERVICE_GROUPS; do
+    getent group "\$group" >/dev/null || groupadd --system "\$group"
+done
+getent passwd $SERVICE_USER >/dev/null || \\
+    useradd --system --user-group --no-create-home --shell /usr/sbin/nologin $SERVICE_USER
+for group in $SERVICE_GROUPS; do usermod -aG "\$group" $SERVICE_USER; done
+if [ ! -e /etc/$NAME/$CONFIG_NAME ]; then
+    install -o root -g "\$(id -gn $SERVICE_USER)" -m 0640 /etc/$NAME/$CONFIG_NAME.example /etc/$NAME/$CONFIG_NAME
+fi
+SETUP
+}
+first_install_note() {
+    cat <<NOTE
+    echo "$NAME is installed."
+    echo "  Settings: sudo nano /etc/$NAME/$CONFIG_NAME"
+    echo "  Start:    sudo systemctl enable --now $NAME"
+    echo "  Logs:     journalctl -u $NAME -f"
+NOTE
+}
 
-    local pkg_root="$RELEASE_DIR/deb-build-${target}"
-    local install_prefix="$pkg_root/usr/bin"
-    local service_dir="$pkg_root/lib/systemd/system"
-    local config_dir="$pkg_root/etc/$PKG_NAME"
-    local debian_dir="$pkg_root/DEBIAN"
+stage_linux() {
+    local target=$1 root=$2
+    install -d "$root/usr/bin" "$root/usr/lib/systemd/system" "$root/etc/$NAME" "$root/usr/share/doc/$NAME"
+    install -m 0755 "$WORK/$target/$NAME" "$root/usr/bin/$NAME"
+    write_unit "$root/usr/lib/systemd/system/$NAME.service"
+    install -m 0644 "$EXAMPLE_CONFIG" "$root/etc/$NAME/$CONFIG_NAME.example"
+    install -m 0644 "$LICENSE_FILE" "$root/usr/share/doc/$NAME/copyright"
+    # shellcheck disable=SC2086
+    install -m 0644 "$WORK/$target/THIRD_PARTY_LICENSES.txt" $EXTRA_DOCS "$root/usr/share/doc/$NAME/"
+}
 
-    mkdir -p "$install_prefix" "$service_dir" "$config_dir" "$debian_dir"
-
-    cp "$bin_path" "$install_prefix/$PKG_NAME"
-    chmod 755 "$install_prefix/$PKG_NAME"
-
-    [[ -f "$SERVICE_FILE" ]] && \
-        cp "$SERVICE_FILE" "$service_dir/${PKG_NAME}.service" || \
-        warn "Service file not found at $SERVICE_FILE – skipping"
-
-    [[ -f "$PROJECT_DIR/example.settings.toml" ]] && \
-        cp "$PROJECT_DIR/example.settings.toml" "$config_dir/settings.toml.example"
-
-    # GPL-3.0: ship the licence text (Debian policy location)
-    mkdir -p "$pkg_root/usr/share/doc/$PKG_NAME"
-    cp "$PROJECT_DIR/LICENSE" "$pkg_root/usr/share/doc/$PKG_NAME/copyright"
-
-    cat > "$debian_dir/control" <<EOF
-Package: $PKG_NAME
-Version: $PKG_VERSION
-Architecture: $deb_arch
-Depends: libc6 (>= 2.28), libudev1
-Maintainer: $PKG_MAINTAINER
-Description: $PKG_DESCRIPTION
- Bridges a GPS device (serial or TCP/IP) to an MQTT broker.
- Runs as a systemd service in production or as an interactive TUI.
+deb() {
+    local target=$1 arch root
+    need dpkg-deb dpkg
+    [[ $target == *-x64 ]] && arch=amd64 || arch=arm64
+    root="$WORK/deb-$arch"
+    stage_linux "$target" "$root"
+    install -d "$root/DEBIAN"
+    cat > "$root/DEBIAN/control" <<CONTROL
+Package: $NAME
+Version: $VERSION
+Architecture: $arch
+Depends: libc6 (>= 2.28), passwd
+Maintainer: $MAINTAINER
 Section: misc
 Priority: optional
-Homepage: $PKG_URL
-EOF
-
-    cat > "$debian_dir/postinst" <<'POSTINST'
-#!/bin/bash
+Homepage: $URL
+Description: $SUMMARY
+$(printf '%s\n' "$DESCRIPTION" | sed 's/^/ /')
+CONTROL
+    cat > "$root/DEBIAN/postinst" <<POSTINST
+#!/bin/sh
 set -e
-# Create service user in dialout+tty groups for serial GPS access
-if ! id gps &>/dev/null; then
-    useradd --system --no-create-home --shell /usr/sbin/nologin \
-            --groups dialout,tty gps 2>/dev/null || true
-fi
-if command -v systemctl >/dev/null 2>&1; then
+[ "\$1" = configure ] || exit 0
+configured=no; [ ! -e /etc/$NAME/$CONFIG_NAME ] || configured=yes
+$(setup_script)
+if [ -d /run/systemd/system ]; then
     systemctl daemon-reload
-    systemctl enable gps-to-mqtt.service || true
-    echo "Service installed. Edit /etc/gps-to-mqtt/settings.toml, then:"
-    echo "  sudo systemctl start gps-to-mqtt"
+    if [ -n "\$2" ]; then
+        # Packages before $SERVICE_KEPT_SINCE stopped and disabled the service on upgrade.
+        if [ \$configured = yes ] && [ -n "$SERVICE_KEPT_SINCE" ] && dpkg --compare-versions "\$2" lt "$SERVICE_KEPT_SINCE"; then
+            systemctl enable --now $NAME.service || true
+        else
+            systemctl try-restart $NAME.service || true
+        fi
+    fi
 fi
-exit 0
+if [ -z "\$2" ]; then
+$(first_install_note)
+fi
 POSTINST
-    chmod 755 "$debian_dir/postinst"
-
-    cat > "$debian_dir/prerm" <<'PRERM'
-#!/bin/bash
+    # An upgrade must not stop or disable a running bridge.
+    cat > "$root/DEBIAN/prerm" <<PRERM
+#!/bin/sh
 set -e
-if command -v systemctl >/dev/null 2>&1; then
-    systemctl stop    gps-to-mqtt.service 2>/dev/null || true
-    systemctl disable gps-to-mqtt.service 2>/dev/null || true
+if [ "\$1" = remove ] && [ -d /run/systemd/system ]; then
+    systemctl disable --now $NAME.service || true
 fi
-exit 0
 PRERM
-    chmod 755 "$debian_dir/prerm"
-
-    mkdir -p "$LINUX_DEB_DIR"
-    local deb_file="$LINUX_DEB_DIR/${PKG_NAME}_${PKG_VERSION}_${deb_arch}.deb"
-    dpkg-deb --root-owner-group --build "$pkg_root" "$deb_file"
-    rm -rf "$pkg_root"
-    log "DEB created: $deb_file"
+    cat > "$root/DEBIAN/postrm" <<POSTRM
+#!/bin/sh
+set -e
+[ "\$1" != purge ] || rm -rf /etc/$NAME
+[ ! -d /run/systemd/system ] || systemctl daemon-reload || true
+POSTRM
+    chmod 0755 "$root/DEBIAN/postinst" "$root/DEBIAN/prerm" "$root/DEBIAN/postrm"
+    dpkg-deb --root-owner-group --build "$root" "$OUT/${NAME}_${VERSION}_$arch.deb" >&2
 }
 
-# ---------------------------------------------------------------------------
-# RPM packaging
-# ---------------------------------------------------------------------------
-build_rpm() {
-    local target="$1"
-    require_cmd rpmbuild "Install (Fedora/RHEL): sudo dnf install rpm-build  OR  brew install rpm"
-
-    local bin_path
-    bin_path="$(build_binary "$target")" || return 1
-    local rpm_arch
-    rpm_arch="$(rpm_arch_of "$target")"
-
-    local build_root="$RELEASE_DIR/rpm-build-${target}"
-    local rpm_sources="$build_root/SOURCES"
-    local rpm_specs="$build_root/SPECS"
-    mkdir -p "$rpm_sources" "$rpm_specs" \
-             "$build_root/BUILD" "$build_root/BUILDROOT" \
-             "$build_root/RPMS"  "$build_root/SRPMS"
-
-    cp "$bin_path" "$rpm_sources/$PKG_NAME"
-    [[ -f "$SERVICE_FILE" ]] && \
-        cp "$SERVICE_FILE" "$rpm_sources/${PKG_NAME}.service"
-    [[ -f "$PROJECT_DIR/example.settings.toml" ]] && \
-        cp "$PROJECT_DIR/example.settings.toml" "$rpm_sources/settings.toml.example"
-    cp "$PROJECT_DIR/LICENSE" "$rpm_sources/LICENSE"
-
-    local spec_file="$rpm_specs/${PKG_NAME}.spec"
-    cat > "$spec_file" <<EOF
-Name:           $PKG_NAME
-Version:        $PKG_VERSION
-Release:        1%{?dist}
-Summary:        $PKG_DESCRIPTION
-License:        $PKG_LICENSE
-URL:            $PKG_URL
-BuildArch:      $rpm_arch
-
-%global debug_package %{nil}
-
-# Fallback systemd macros for building in minimal environments
-%{!?systemd_post:                    %define systemd_post(p)                    :}
-%{!?systemd_preun:                   %define systemd_preun(p)                   :}
-%{!?systemd_postun_with_restart:     %define systemd_postun_with_restart(p)     :}
-
+rpm_package() {
+    local target=$1 arch root top true_bin
+    need rpmbuild rpm
+    [[ $target == *-x64 ]] && arch=x86_64 || arch=aarch64
+    root="$WORK/rpm-root-$arch"; top="$WORK/rpm-$arch"; true_bin=$(command -v true)
+    stage_linux "$target" "$root"
+    mkdir -p "$top"/{BUILD,BUILDROOT,RPMS,SOURCES,SPECS,SRPMS}
+    cat > "$top/SPECS/$NAME.spec" <<SPEC
+Name: $NAME
+Version: $VERSION
+Release: 1
+Summary: $SUMMARY
+License: $LICENSE
+URL: $URL
+AutoReqProv: no
+Requires: glibc >= 2.28
+Requires(pre): shadow-utils
 %description
-Bridges a GPS device (serial or TCP/IP) to an MQTT broker.
-Runs as a systemd service in production or as an interactive TUI.
-
-%prep
-
-%build
-
+$DESCRIPTION
 %install
-mkdir -p %{buildroot}%{_bindir}
-install -m755 %{_sourcedir}/$PKG_NAME %{buildroot}%{_bindir}/$PKG_NAME
-mkdir -p %{buildroot}%{_unitdir}
-install -m644 %{_sourcedir}/${PKG_NAME}.service %{buildroot}%{_unitdir}/${PKG_NAME}.service
-mkdir -p %{buildroot}%{_sysconfdir}/$PKG_NAME
-install -m644 %{_sourcedir}/settings.toml.example \
-              %{buildroot}%{_sysconfdir}/$PKG_NAME/settings.toml.example
-cp %{_sourcedir}/LICENSE %{_builddir}/LICENSE
-
-%pre
-getent group  dialout >/dev/null || groupadd -r dialout || true
-getent passwd gps >/dev/null || \
-    useradd --system --no-create-home --shell /sbin/nologin \
-            -G dialout,tty gps || true
-
-%files
-%license LICENSE
-%{_bindir}/$PKG_NAME
-%{_unitdir}/${PKG_NAME}.service
-%dir %{_sysconfdir}/$PKG_NAME
-%config(noreplace) %{_sysconfdir}/$PKG_NAME/settings.toml.example
-
+mkdir -p %{buildroot}
+cp -a "$root/." %{buildroot}/
 %post
-%systemd_post ${PKG_NAME}.service
-echo "Service installed. Copy and edit the config, then start:"
-echo "  sudo cp /etc/$PKG_NAME/settings.toml.example /etc/$PKG_NAME/settings.toml"
-echo "  sudo systemctl start $PKG_NAME"
-
-%preun
-%systemd_preun ${PKG_NAME}.service
-
-%postun
-%systemd_postun_with_restart ${PKG_NAME}.service
-EOF
-
-    mkdir -p "$LINUX_RPM_DIR"
-
-    local host_arch
-    host_arch="$(uname -m)"
-    local host_os
-    host_os="$(uname -s)"
-
-    local need_docker=false
-    if [[ "$host_os" == "Darwin" ]]; then
-        # Always use Docker on macOS: native rpmbuild stamps packages with OS=darwin,
-        # causing "intended for a different operating system" errors on Linux RPM systems.
-        need_docker=true
-    elif [[ ("$host_arch" == "arm64" || "$host_arch" == "aarch64") && "$rpm_arch" == "x86_64" ]]; then
-        need_docker=true
-    fi
-
-    if $need_docker; then
-        local docker_platform
-        docker_platform="linux/$([[ "$rpm_arch" == "x86_64" ]] && echo "amd64" || echo "arm64")"
-        log "  Building $rpm_arch RPM via Docker ($docker_platform)…"
-        docker run --rm \
-            --platform "$docker_platform" \
-            -v "$build_root:/build_root" \
-            fedora:latest \
-            bash -c "
-                dnf install -yq rpm-build >/dev/null 2>&1
-                rpmbuild \
-                    --define '_topdir /build_root' \
-                    --define '_bindir /usr/bin' \
-                    --define '_sbindir /usr/sbin' \
-                    --define '_sysconfdir /etc' \
-                    --define '_unitdir /usr/lib/systemd/system' \
-                    --define 'dist %{nil}' \
-                    -bb /build_root/SPECS/${PKG_NAME}.spec
-            "
-    else
-        rpmbuild \
-            --define "_topdir $build_root" \
-            --define "_bindir /usr/bin" \
-            --define "_sbindir /usr/sbin" \
-            --define "_sysconfdir /etc" \
-            --define "_unitdir /usr/lib/systemd/system" \
-            --define "_build_cpu $rpm_arch" \
-            --define "_host_cpu $rpm_arch" \
-            --define "_target_cpu $rpm_arch" \
-            -bb "$spec_file"
-    fi
-
-    find "$build_root/RPMS" -name '*.rpm' -exec cp {} "$LINUX_RPM_DIR/" \;
-    rm -rf "$build_root"
-    log "RPM created in: $LINUX_RPM_DIR"
-}
-
-# ---------------------------------------------------------------------------
-# Windows ZIP (binary + example config)
-# ---------------------------------------------------------------------------
-build_win_zip() {
-    local target="$1"   # win-x64
-    local bin_path
-    bin_path="$(build_binary "$target")" || return 1
-
-    local arch_label
-    case "$target" in
-        win-x64) arch_label="windows-x64" ;;
-    esac
-
-    mkdir -p "$WIN_DIR"
-    local stage_dir="$RELEASE_DIR/win-stage-${target}"
-    mkdir -p "$stage_dir"
-
-    cp "$bin_path" "$stage_dir/${PKG_NAME}.exe"
-    [[ -f "$PROJECT_DIR/example.settings.toml" ]] && \
-        cp "$PROJECT_DIR/example.settings.toml" "$stage_dir/settings.toml.example"
-    cp "$PROJECT_DIR/LICENSE" "$stage_dir/LICENSE"
-    cat > "$stage_dir/README.txt" <<EOF
-gps-to-mqtt v$PKG_VERSION – Windows
-
-Usage:
-  gps-to-mqtt.exe --config settings.toml
-
-1. Copy settings.toml.example to settings.toml and edit it.
-2. Run the .exe in a terminal or install as a Windows Service with NSSM:
-     nssm install gps-to-mqtt "C:\path\to\gps-to-mqtt.exe"
-     nssm set    gps-to-mqtt AppParameters "--config C:\path\to\settings.toml"
-     nssm start  gps-to-mqtt
-
-Project: $PKG_URL
-EOF
-
-    local zip_file="$WIN_DIR/${PKG_NAME}_${PKG_VERSION}_${arch_label}.zip"
-    (cd "$stage_dir" && zip -r "$zip_file" .)
-    rm -rf "$stage_dir"
-    log "Windows ZIP created: $zip_file"
-}
-
-# ---------------------------------------------------------------------------
-# macOS tar.gz (used by Homebrew and direct download)
-# ---------------------------------------------------------------------------
-build_mac_targz() {
-    local target="$1"   # mac-x64 or mac-arm64
-    local bin_path
-    bin_path="$(build_binary "$target")" || return 1
-
-    local arch_label
-    case "$target" in
-        mac-x64)   arch_label="macos-x86_64" ;;
-        mac-arm64) arch_label="macos-arm64" ;;
-    esac
-
-    mkdir -p "$MAC_DIR"
-    local stage_dir="$RELEASE_DIR/mac-stage-${target}"
-    mkdir -p "$stage_dir"
-
-    cp "$bin_path" "$stage_dir/$PKG_NAME"
-    chmod 755 "$stage_dir/$PKG_NAME"
-    [[ -f "$PROJECT_DIR/example.settings.toml" ]] && \
-        cp "$PROJECT_DIR/example.settings.toml" "$stage_dir/settings.toml.example"
-    cp "$PROJECT_DIR/LICENSE" "$stage_dir/LICENSE"
-
-    local tgz_file="$MAC_DIR/${PKG_NAME}_${PKG_VERSION}_${arch_label}.tar.gz"
-    tar -czf "$tgz_file" -C "$stage_dir" .
-    rm -rf "$stage_dir"
-
-    # Print SHA256 – needed for the Homebrew formula
-    local sha256
-    sha256="$(shasum -a 256 "$tgz_file" | awk '{print $1}')"
-    log "macOS tar.gz created: $tgz_file"
-    log "  SHA256 ($arch_label): $sha256"
-    echo "$arch_label $sha256" >> "$MAC_DIR/sha256sums.txt"
-}
-
-# ---------------------------------------------------------------------------
-# Main
-# ---------------------------------------------------------------------------
-mkdir -p "$LINUX_DEB_DIR" "$LINUX_RPM_DIR" "$WIN_DIR" "$MAC_DIR"
-
-# Check Docker once upfront if any Linux or Windows targets are requested.
-if [[ ${#LINUX_TARGETS[@]} -gt 0 || ${#WIN_TARGETS[@]} -gt 0 ]]; then
-    check_docker
+$(setup_script)
+if [ -d /run/systemd/system ]; then systemctl daemon-reload || :; fi
+if [ "\$1" = 1 ]; then
+$(first_install_note)
 fi
+%preun
+if [ "\$1" = 0 ] && [ -d /run/systemd/system ]; then systemctl disable --now $NAME.service || :; fi
+%postun
+if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload || :
+    if [ "\$1" -ge 1 ]; then systemctl try-restart $NAME.service || :; fi
+fi
+%files
+%defattr(-,root,root,-)
+/usr/bin/$NAME
+/usr/lib/systemd/system/$NAME.service
+%dir /etc/$NAME
+/etc/$NAME/$CONFIG_NAME.example
+%license /usr/share/doc/$NAME/copyright
+/usr/share/doc/$NAME
+SPEC
+    rpmbuild --quiet --target "$arch-linux" --define "_topdir $top" --define "__strip $true_bin" \
+        --define "__os_install_post $true_bin" -bb "$top/SPECS/$NAME.spec" >&2
+    find "$top/RPMS" -name '*.rpm' -exec cp {} "$OUT/" \;
+}
 
-# ----- Linux -----
-for target in "${LINUX_TARGETS[@]:-}"; do
-    [[ -z "$target" ]] && continue
-    log "=== Linux target: $target ==="
-    case "$PKG_TYPE" in
-        deb)   build_deb "$target" ;;
-        rpm)   build_rpm "$target" ;;
-        targz) warn "targz not applicable to Linux targets" ;;
-        zip)   warn "zip not applicable to Linux targets" ;;
-        all)
-            build_deb "$target" || die "DEB build failed for $target"
-            build_rpm "$target" || die "RPM build failed for $target"
-            ;;
+[[ $# -gt 0 ]] && TARGETS="$*"
+for target in $TARGETS; do
+    compile "$target"
+    case "$target" in
+        linux-x64)   archive "$target" linux-x86_64; deb "$target"; rpm_package "$target" ;;
+        linux-arm64) archive "$target" linux-arm64;  deb "$target"; rpm_package "$target" ;;
+        mac-x64)     archive "$target" macos-x86_64 ;;
+        mac-arm64)   archive "$target" macos-arm64 ;;
+        windows-x64) archive "$target" windows-x64 ;;
     esac
 done
 
-# ----- Windows -----
-for target in "${WIN_TARGETS[@]:-}"; do
-    [[ -z "$target" ]] && continue
-    log "=== Windows target: $target ==="
-    case "$PKG_TYPE" in
-        zip|all) build_win_zip "$target" || die "Windows ZIP failed for $target" ;;
-        deb|rpm) warn "deb/rpm not applicable to Windows targets" ;;
-    esac
-done
-
-# ----- macOS -----
-for target in "${MAC_TARGETS[@]:-}"; do
-    [[ -z "$target" ]] && continue
-    log "=== macOS target: $target ==="
-    case "$PKG_TYPE" in
-        targz|all) build_mac_targz "$target" || die "macOS tar.gz failed for $target" ;;
-        deb|rpm)   warn "deb/rpm not applicable to macOS targets" ;;
-    esac
-done
-
-# ----- Summary -----
-log "=== Build complete. Packages in $RELEASE_DIR ==="
-find "$RELEASE_DIR" \( -name "*.deb" -o -name "*.rpm" -o -name "*.zip" -o -name "*.tar.gz" \) \
-    2>/dev/null | sort | while read -r f; do
-    echo "  $f"
-done
-
-# ---------------------------------------------------------------------------
-# Cleanup – remove Cargo build artifacts to reclaim disk space.
-# ---------------------------------------------------------------------------
-log "=== Cleaning up Cargo build artifacts …"
-ALL_TRIPLES=()
-for t in "${LINUX_TARGETS[@]:-}" "${WIN_TARGETS[@]:-}" "${MAC_TARGETS[@]:-}"; do
-    [[ -z "$t" ]] && continue
-    ALL_TRIPLES+=("$(get_triple "$t")")
-done
-
-for triple in "${ALL_TRIPLES[@]:-}"; do
-    [[ -z "$triple" ]] && continue
-    target_dir="$PROJECT_DIR/target/$triple/release"
-    if [[ -d "$target_dir" ]]; then
-        find "$target_dir" -maxdepth 1 -type f -delete
-        rm -rf "$target_dir/incremental" "$target_dir/build" "$target_dir/deps"
-        log "  Cleaned: target/$triple/release"
-    fi
-done
-
-log "=== Cleanup done. Disk usage of release dir ==="
-du -sh "$RELEASE_DIR" 2>/dev/null || true
+(cd "$OUT" && rm -f SHA256SUMS && shasum -a 256 -- *.* > "$WORK/SHA256SUMS" && mv "$WORK/SHA256SUMS" .)
+log "Packages in release/$VERSION:"
+(cd "$OUT" && ls -1 >&2)

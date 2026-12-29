@@ -15,10 +15,12 @@ description: Prepare a gps-to-mqtt release — version, changelog, dependency up
    changes first, then features, fixes and security).
 5. Hardware smoke test (hardware-validation skill), or state explicitly that it was skipped.
 6. `docker build -t gps-to-mqtt:<v> .` and `docker run --rm gps-to-mqtt:<v> --check-config`.
-7. `./scripts/build_packages.sh [--platform …]`, which writes to `release/<version>/`
-   (gitignored). Packages ship `LICENSE` (Debian `copyright`, RPM `%license`).
-   Signing material and repository credentials stay in their private locations.
+7. `./scripts/build_packages.sh [target …]` writes every package and
+   `SHA256SUMS` to `release/<version>/` (gitignored). Project details are in
+   `scripts/package.env`; the script itself is identical in the five bridge
+   repositories, so change all copies together. Install a DEB and an RPM in a
+   container before uploading.
 8. The Homebrew formula lives in `../../homebrew/homebrew-g86racing`; update its
    URL, sha256 and licence there (separate repository).
 
-Licence: GPL-3.0-only (`LICENSE`, `Cargo.toml`, `PKG_LICENSE` in the build script).
+Licence: GPL-3.0-only (`LICENSE`, `Cargo.toml`, `LICENSE` in `scripts/package.env`).

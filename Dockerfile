@@ -1,9 +1,9 @@
 # ── Build stage ────────────────────────────────────────────────────────────────
 FROM rust:1-slim-bookworm AS builder
 
-# cmake + perl for aws-lc-sys (rustls), pkg-config + libudev-dev for serialport
+# cmake + perl for aws-lc-sys (rustls)
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        perl make cmake pkg-config libudev-dev \
+        perl make cmake \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
@@ -21,7 +21,7 @@ RUN touch src/main.rs && cargo build --release --locked
 FROM debian:bookworm-slim
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        ca-certificates libudev1 \
+        ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd -r gps \
     && useradd -r -g gps --groups dialout --no-create-home --shell /usr/sbin/nologin gps \
