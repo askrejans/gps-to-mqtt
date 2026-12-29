@@ -233,7 +233,8 @@ fi
 %license /usr/share/doc/$NAME/copyright
 /usr/share/doc/$NAME
 SPEC
-    rpmbuild --quiet --target "$arch-linux" --define "_topdir $top" --define "__strip $true_bin" \
+    # Format 4: RHEL and Fedora cannot read repository signatures of format 6.
+    rpmbuild --quiet --target "$arch-linux" --define "_rpmformat 4" --define "_topdir $top" --define "__strip $true_bin" \
         --define "__os_install_post $true_bin" -bb "$top/SPECS/$NAME.spec" >&2
     find "$top/RPMS" -name '*.rpm' -exec cp {} "$OUT/" \;
 }
